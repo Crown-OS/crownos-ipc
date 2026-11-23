@@ -21,7 +21,9 @@ pub struct Credentials {
 }
 
 impl Credentials {
-    pub(crate) fn from_socket(fd: impl AsFd) -> std::io::Result<Self> {
+    /// Reads the peer of a connected Unix socket, for programs that accept
+    /// connections themselves, such as a Wayland compositor.
+    pub fn from_socket(fd: impl AsFd) -> std::io::Result<Self> {
         let ucred = rustix::net::sockopt::socket_peercred(&fd)?;
         let pidfd = crate::pidfd::peer_pidfd(fd.as_fd(), Some(ucred.pid)).ok();
         let pid = ucred.pid.as_raw_nonzero().get();
