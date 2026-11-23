@@ -4,11 +4,14 @@
 use std::io::Read as _;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use crownos_ipc::{Caller, Error, PeerId, RemoteError, Server, ServiceBuilder};
+
+mod support;
+
+use support::TestDirectory;
 
 const SERVICE: &str = "peertest";
 const CHILD_SOCKET_DIRECTORY: &str = "CROWNOS_IPC_TEST_CHILD_DIRECTORY";
@@ -48,10 +51,8 @@ impl peertest::PeerHandler for Recorder {
     fn hand_over(&mut self, _caller: Caller<'_>, _file: OwnedFd) {}
 }
 
-fn test_directory() -> PathBuf {
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let index = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("crownos-ipc-peer-{}-{index}", std::process::id()))
+fn test_directory() -> TestDirectory {
+    support::test_directory("peer")
 }
 
 fn server(directory: &Path, verify_sender_per_frame: bool) -> Result<Server, Error> {

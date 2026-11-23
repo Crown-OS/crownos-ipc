@@ -1,7 +1,8 @@
 #![cfg(feature = "tokio")]
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+mod support;
+
+use support::{TestDirectory, test_directory};
 
 use crownos_ipc::adapter::tokio::{AsyncClient, serve, serve_with_outbox};
 use crownos_ipc::{RemoteError, ServiceBuilder};
@@ -27,10 +28,8 @@ impl tokproto::Handler for H {
     }
 }
 
-fn test_dir() -> PathBuf {
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("crownos-ipc-tok-{}-{n}", std::process::id()))
+fn test_dir() -> TestDirectory {
+    test_directory("tok")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -107,7 +107,8 @@ impl ServiceBuilder {
     /// the kernel attaches no pidfd, the server drops the peer.
     ///
     /// Use this when the identity of the connecting process authorizes the
-    /// requests. `build` fails on a kernel without `SO_PASSPIDFD`.
+    /// requests. `build` fails on a kernel without `SO_PASSPIDFD` or pidfs
+    /// (Linux 6.9 or later), because only pidfs pidfds can be compared.
     pub fn verify_sender_per_frame(mut self, verify: bool) -> Self {
         self.verify_sender_per_frame = verify;
         self
@@ -157,6 +158,7 @@ impl AsFd for Server {
 impl Server {
     fn from_parts(listener: UnixListener, builder: ServiceBuilder) -> Result<Self, Error> {
         if builder.verify_sender_per_frame {
+            ProcessIdentity::of_this_process()?;
             enable_pidfd_passing(listener.as_fd())?;
         }
         Ok(Self {

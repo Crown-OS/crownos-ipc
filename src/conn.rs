@@ -108,7 +108,7 @@ impl Connection {
         };
         sender_pidfd
             .and_then(|pidfd| ProcessIdentity::of(pidfd).ok())
-            .is_some_and(|sender| sender.is_same_process(expected))
+            .is_some_and(|sender| sender == expected)
     }
 
     pub fn is_closed(&self) -> bool {

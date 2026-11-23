@@ -95,14 +95,41 @@ pub(crate) fn connect(dir: &Path, service: &str) -> Result<UnixStream, Error> {
     }
 }
 
+/// A socket directory for one test, removed when dropped.
 #[cfg(test)]
-pub(crate) fn test_dir() -> PathBuf {
+pub(crate) struct TestDirectory(PathBuf);
+
+#[cfg(test)]
+impl std::ops::Deref for TestDirectory {
+    type Target = PathBuf;
+
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl AsRef<Path> for TestDirectory {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_dir() -> TestDirectory {
     use std::sync::atomic::{AtomicU32, Ordering};
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("crownos-ipc-test-{}-{n}", std::process::id()));
     ensure_dir(&dir).expect("test dir");
-    dir
+    TestDirectory(dir)
 }
 
 #[cfg(test)]

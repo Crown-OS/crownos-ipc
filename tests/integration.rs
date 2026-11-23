@@ -1,6 +1,8 @@
+mod support;
+
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
+use support::{TestDirectory, test_directory};
 
 use serde::{Deserialize, Serialize};
 
@@ -11,10 +13,8 @@ use crownos_ipc::{
 
 const TIMEOUT: Option<Duration> = Some(Duration::from_secs(5));
 
-fn test_dir() -> PathBuf {
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("crownos-ipc-it-{}-{n}", std::process::id()))
+fn test_dir() -> TestDirectory {
+    test_directory("it")
 }
 
 #[derive(Serialize, Deserialize)]

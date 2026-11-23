@@ -6,10 +6,11 @@ pub struct Credentials {
     pub uid: u32,
     pub gid: u32,
     pub pid: i32,
-    /// The pidfd of the process that connected, from `SO_PEERPIDFD`, so it
-    /// cannot name a later process that reuses the pid. `None` when the
-    /// process exited before accept. Use it, not `pid`, to look up the exe or
-    /// the cgroup of the peer.
+    /// The pidfd of the process that connected. From `SO_PEERPIDFD` it
+    /// always names that process. On kernels before 6.5 it comes from
+    /// `pidfd_open` of `pid`, which can name a later process that reuses the
+    /// pid when the peer exits before accept. `None` when neither works. Use
+    /// it, not `pid`, to look up the exe or the cgroup of the peer.
     pub pidfd: Option<OwnedFd>,
 }
 
