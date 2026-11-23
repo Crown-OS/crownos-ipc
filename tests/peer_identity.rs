@@ -62,6 +62,19 @@ fn server(directory: &Path, verify_sender_per_frame: bool) -> Result<Server, Err
         .build()
 }
 
+/// A server that checks each sender, or `None` on a kernel without pidfs,
+/// where the check cannot run and the test is skipped.
+fn verifying_server(directory: &Path) -> Result<Option<Server>, Error> {
+    match server(directory, true) {
+        Ok(server) => Ok(Some(server)),
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::Unsupported => {
+            eprintln!("skipped: the kernel has no pidfs");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Reads whatever arrived for `peer` and hands it to `recorder`.
 fn pump(server: &mut Server, peer: PeerId, recorder: &mut Recorder) -> Result<(), Error> {
     server.handle_readable(peer)?;
@@ -97,7 +110,9 @@ fn a_peer_handler_sees_the_kernel_credentials_of_its_caller() -> Result<(), Erro
 #[test]
 fn a_verified_peer_may_write_before_the_server_accepts() -> Result<(), Error> {
     let directory = test_directory();
-    let mut server = server(&directory, true)?;
+    let Some(mut server) = verifying_server(&directory)? else {
+        return Ok(());
+    };
     let mut client = peertest::Client::connect_in(&directory)?;
     client.mark(1)?;
     let peer = accept(&mut server)?;
@@ -111,7 +126,9 @@ fn a_verified_peer_may_write_before_the_server_accepts() -> Result<(), Error> {
 #[test]
 fn bytes_from_a_child_that_inherited_the_socket_drop_the_peer() -> Result<(), Error> {
     let directory = test_directory();
-    let mut server = server(&directory, true)?;
+    let Some(mut server) = verifying_server(&directory)? else {
+        return Ok(());
+    };
     let mut client = peertest::Client::connect_in(&directory)?;
     let peer = accept(&mut server)?;
     client.mark(1)?;
@@ -150,7 +167,9 @@ fn child_sends_one_mark_and_exits() -> Result<(), Error> {
 #[test]
 fn a_peer_that_sends_and_exits_is_still_heard() -> Result<(), Error> {
     let directory = test_directory();
-    let mut server = server(&directory, true)?;
+    let Some(mut server) = verifying_server(&directory)? else {
+        return Ok(());
+    };
     let status = Command::new(std::env::current_exe()?)
         .args([
             "--exact",
