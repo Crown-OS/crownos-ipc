@@ -1,5 +1,7 @@
 use std::os::fd::{AsFd, OwnedFd};
 
+use crate::program::PeerProgram;
+
 /// Kernel-verified peer identity, captured once at accept time.
 #[derive(Debug)]
 pub struct Credentials {
@@ -12,17 +14,26 @@ pub struct Credentials {
     /// pid when the peer exits before accept. `None` when neither works. Use
     /// it, not `pid`, to look up the exe or the cgroup of the peer.
     pub pidfd: Option<OwnedFd>,
+    /// What the peer ran when it connected, read once at accept. `None`
+    /// when it could not be read, for example because the peer turned off
+    /// `PR_SET_DUMPABLE` first. Treat `None` as unidentified, never as trusted.
+    pub program: Option<PeerProgram>,
 }
 
 impl Credentials {
     pub(crate) fn from_socket(fd: impl AsFd) -> std::io::Result<Self> {
         let ucred = rustix::net::sockopt::socket_peercred(&fd)?;
         let pidfd = crate::pidfd::peer_pidfd(fd.as_fd(), Some(ucred.pid)).ok();
+        let pid = ucred.pid.as_raw_nonzero().get();
+        let program = pidfd
+            .as_ref()
+            .and_then(|pidfd| PeerProgram::read(pid, pidfd));
         Ok(Self {
             uid: ucred.uid.as_raw(),
             gid: ucred.gid.as_raw(),
-            pid: ucred.pid.as_raw_nonzero().get(),
+            pid,
             pidfd,
+            program,
         })
     }
 }
@@ -76,6 +87,7 @@ mod tests {
         assert_eq!(cred.uid, rustix::process::geteuid().as_raw());
         assert_eq!(cred.pid, std::process::id() as i32);
         assert!(cred.pidfd.is_some());
+        assert!(cred.program.is_some());
     }
 
     #[test]
@@ -91,6 +103,7 @@ mod tests {
             gid: cred.gid,
             pid: cred.pid,
             pidfd: None,
+            program: None,
         };
         assert!(!Authorizer::SameUid.allows(&other));
         assert!(Authorizer::Uids(vec![cred.uid + 1]).allows(&other));
