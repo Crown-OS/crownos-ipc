@@ -113,6 +113,6 @@ pub use conn::{ConnLimits, Connection, Interest, Message};
 pub use cred::{Authorizer, Credentials};
 pub use error::{Error, RemoteError};
 pub use frame::Kind;
-pub use program::PeerProgram;
+pub use program::{PeerProgram, pidfd_names_pid};
 pub use proto::{EventMsg, MethodMsg};
 pub use server::{Limits, PeerId, Server, ServiceBuilder};

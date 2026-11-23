@@ -40,7 +40,7 @@ impl PeerProgram {
             .map(|argument| String::from_utf8_lossy(argument).into_owned())
             .collect();
         let working_directory = std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
-        names_pid(pidfd, pid).then_some(Self {
+        pidfd_names_pid(pidfd, pid).then_some(Self {
             executable,
             arguments,
             working_directory,
@@ -48,8 +48,9 @@ impl PeerProgram {
     }
 }
 
-/// Whether `pidfd` names the live process `pid`.
-fn names_pid(pidfd: &OwnedFd, pid: i32) -> bool {
+/// Whether `pidfd` names the live process `pid`: the process that the pidfd
+/// was opened for still runs.
+pub fn pidfd_names_pid(pidfd: &OwnedFd, pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))
         .ok()
         .and_then(|fdinfo| {
