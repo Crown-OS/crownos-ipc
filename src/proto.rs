@@ -51,6 +51,9 @@ pub trait EventMsg: Serialize + DeserializeOwned {
 ///   an implementation missing a method does not compile;
 /// - `dispatch(handler, server, peer, msg)`, routing one message to a
 ///   `Handler` and sending the reply/error back;
+/// - `PeerHandler`, the same methods with a [`Caller`](crate::Caller) first,
+///   and `dispatch_with_peer`, which routes to it. Implement it instead of
+///   `Handler` when the reply depends on who asks;
 /// - one serde struct per event implementing [`EventMsg`], plus an `Event`
 ///   enum over all of them.
 ///
@@ -86,7 +89,40 @@ macro_rules! protocol {
                     let $crate::Message { kind, selector, req_id, payload, mut fds } = msg;
                     let _ = (&payload, &mut fds);
                     $crate::__proto_dispatch_arms! {
-                        (handler server peer kind selector req_id payload fds) $($body)*
+                        [Handler] (handler server peer kind selector req_id payload fds) $($body)*
+                    }
+                    if kind == $crate::Kind::Request {
+                        let _ = server.reply_err(
+                            peer,
+                            req_id,
+                            &$crate::RemoteError::unknown_method(selector),
+                        );
+                    }
+                    ::core::result::Result::Ok(())
+                }
+
+                /// [`Handler`] for services that decide by caller: every
+                /// method also gets the peer and its kernel credentials.
+                pub trait PeerHandler {
+                    $crate::__proto_peer_handler_fns! { $($body)* }
+                }
+
+                /// [`dispatch`] to a [`PeerHandler`].
+                pub fn dispatch_with_peer<H: PeerHandler>(
+                    handler: &mut H,
+                    server: &mut $crate::Server,
+                    peer: $crate::PeerId,
+                    msg: $crate::Message,
+                ) -> ::core::result::Result<(), $crate::Error> {
+                    let $crate::Message { kind, selector, req_id, payload, mut fds } = msg;
+                    let _ = (&payload, &mut fds);
+                    let ::core::option::Option::Some(credentials) = server.credentials(peer) else {
+                        return ::core::result::Result::Ok(());
+                    };
+                    let caller = $crate::Caller { peer, credentials };
+                    let _ = &caller;
+                    $crate::__proto_dispatch_arms! {
+                        [PeerHandler caller] (handler server peer kind selector req_id payload fds) $($body)*
                     }
                     if kind == $crate::Kind::Request {
                         let _ = server.reply_err(
@@ -273,12 +309,55 @@ macro_rules! __proto_handler_fns {
     };
 }
 
-/// Statement sequence inside the generated `dispatch` function.
+/// Required methods inside the generated `PeerHandler` trait.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __proto_peer_handler_fns {
+    () => {};
+    ( $(#[$attr:meta])*
+      fn $name:ident ( $($a:ident : $t:ty),* $(,)? ) $(fds ( $($fd:ident),* $(,)? ))? $(-> $ret:ty)? ;
+      $($rest:tt)*
+    ) => {
+        $(#[$attr])*
+        #[allow(clippy::too_many_arguments)]
+        fn $name(
+            &mut self,
+            caller: $crate::Caller<'_>,
+            $($a: $t,)*
+            $($($fd: ::std::os::fd::OwnedFd,)*)?
+        ) -> ::core::result::Result<$crate::__reply_ty!($($ret)?), $crate::RemoteError>;
+        $crate::__proto_peer_handler_fns! { $($rest)* }
+    };
+    ( $(#[$attr:meta])*
+      notify $name:ident ( $($a:ident : $t:ty),* $(,)? ) $(fds ( $($fd:ident),* $(,)? ))? ;
+      $($rest:tt)*
+    ) => {
+        $(#[$attr])*
+        #[allow(clippy::too_many_arguments)]
+        fn $name(
+            &mut self,
+            caller: $crate::Caller<'_>,
+            $($a: $t,)*
+            $($($fd: ::std::os::fd::OwnedFd,)*)?
+        );
+        $crate::__proto_peer_handler_fns! { $($rest)* }
+    };
+    ( $(#[$attr:meta])*
+      event $name:ident { $($f:tt)* } ;
+      $($rest:tt)*
+    ) => {
+        $crate::__proto_peer_handler_fns! { $($rest)* }
+    };
+}
+
+/// Statement sequence inside the generated `dispatch` and
+/// `dispatch_with_peer` functions. The leading brackets name the trait to
+/// call and, for `PeerHandler`, the caller to pass first.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __proto_dispatch_arms {
-    ( ($handler:ident $server:ident $peer:ident $kind:ident $selector:ident $req_id:ident $payload:ident $fds:ident) ) => {};
-    ( ($handler:ident $server:ident $peer:ident $kind:ident $selector:ident $req_id:ident $payload:ident $fds:ident)
+    ( [$Trait:ident $($caller:ident)?] ($handler:ident $server:ident $peer:ident $kind:ident $selector:ident $req_id:ident $payload:ident $fds:ident) ) => {};
+    ( [$Trait:ident $($caller:ident)?] ($handler:ident $server:ident $peer:ident $kind:ident $selector:ident $req_id:ident $payload:ident $fds:ident)
       $(#[$attr:meta])*
       fn $name:ident ( $($a:ident : $t:ty),* $(,)? ) $(fds ( $($fd:ident),* $(,)? ))? $(-> $ret:ty)? ;
       $($rest:tt)*
@@ -307,7 +386,7 @@ macro_rules! __proto_dispatch_arms {
                 };
             )*)?
             drop(__fd_iter);
-            match Handler::$name($handler, $(__args.$a,)* $($($fd,)*)?) {
+            match $Trait::$name($handler, $($caller,)? $(__args.$a,)* $($($fd,)*)?) {
                 ::core::result::Result::Ok(__reply) => {
                     match $crate::postcard::to_stdvec(&__reply) {
                         ::core::result::Result::Ok(__payload) => {
@@ -329,10 +408,10 @@ macro_rules! __proto_dispatch_arms {
             return ::core::result::Result::Ok(());
         }
         $crate::__proto_dispatch_arms! {
-            ($handler $server $peer $kind $selector $req_id $payload $fds) $($rest)*
+            [$Trait $($caller)?] ($handler $server $peer $kind $selector $req_id $payload $fds) $($rest)*
         }
     };
-    ( ($handler:ident $server:ident $peer:ident $kind:ident $selector:ident $req_id:ident $payload:ident $fds:ident)
+    ( [$Trait:ident $($caller:ident)?] ($handler:ident $server:ident $peer:ident $kind:ident $selector:ident $req_id:ident $payload:ident $fds:ident)
       $(#[$attr:meta])*
       notify $name:ident ( $($a:ident : $t:ty),* $(,)? ) $(fds ( $($fd:ident),* $(,)? ))? ;
       $($rest:tt)*
@@ -361,20 +440,20 @@ macro_rules! __proto_dispatch_arms {
                 };
             )*)?
             drop(__fd_iter);
-            Handler::$name($handler, $(__args.$a,)* $($($fd,)*)?);
+            $Trait::$name($handler, $($caller,)? $(__args.$a,)* $($($fd,)*)?);
             return ::core::result::Result::Ok(());
         }
         $crate::__proto_dispatch_arms! {
-            ($handler $server $peer $kind $selector $req_id $payload $fds) $($rest)*
+            [$Trait $($caller)?] ($handler $server $peer $kind $selector $req_id $payload $fds) $($rest)*
         }
     };
-    ( ($handler:ident $server:ident $peer:ident $kind:ident $selector:ident $req_id:ident $payload:ident $fds:ident)
+    ( [$Trait:ident $($caller:ident)?] ($handler:ident $server:ident $peer:ident $kind:ident $selector:ident $req_id:ident $payload:ident $fds:ident)
       $(#[$attr:meta])*
       event $name:ident { $($f:tt)* } ;
       $($rest:tt)*
     ) => {
         $crate::__proto_dispatch_arms! {
-            ($handler $server $peer $kind $selector $req_id $payload $fds) $($rest)*
+            [$Trait $($caller)?] ($handler $server $peer $kind $selector $req_id $payload $fds) $($rest)*
         }
     };
 }

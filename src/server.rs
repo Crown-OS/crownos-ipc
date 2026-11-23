@@ -3,10 +3,12 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 
+use crate::caller::Caller;
 use crate::conn::{ConnLimits, Connection, Interest, Message};
 use crate::cred::{Authorizer, Credentials};
 use crate::error::{Error, RemoteError};
 use crate::frame::Kind;
+use crate::pidfd::{ProcessIdentity, enable_pidfd_passing};
 use crate::proto::EventMsg;
 use crate::socket;
 
@@ -52,6 +54,7 @@ pub struct ServiceBuilder {
     authorizer: Authorizer,
     limits: Limits,
     socket_mode: u32,
+    verify_sender_per_frame: bool,
 }
 
 impl ServiceBuilder {
@@ -62,6 +65,7 @@ impl ServiceBuilder {
             authorizer: Authorizer::default(),
             limits: Limits::default(),
             socket_mode: 0o600,
+            verify_sender_per_frame: false,
         }
     }
 
@@ -96,6 +100,19 @@ impl ServiceBuilder {
         self
     }
 
+    /// Check the sender of every read against the process that connected
+    /// (off by default). The kernel attaches the sender's pidfd to each read
+    /// (`SO_PASSPIDFD`, Linux 6.5 and later). When a different process
+    /// writes to the socket, for example a child that inherited it, or when
+    /// the kernel attaches no pidfd, the server drops the peer.
+    ///
+    /// Use this when the identity of the connecting process authorizes the
+    /// requests. `build` fails on a kernel without `SO_PASSPIDFD`.
+    pub fn verify_sender_per_frame(mut self, verify: bool) -> Self {
+        self.verify_sender_per_frame = verify;
+        self
+    }
+
     pub fn build(self) -> Result<Server, Error> {
         let dir = match &self.directory {
             Some(d) => {
@@ -105,7 +122,7 @@ impl ServiceBuilder {
             None => socket::socket_dir()?,
         };
         let listener = socket::bind_service(&dir, &self.service, self.socket_mode)?;
-        Ok(Server::from_parts(listener, self))
+        Server::from_parts(listener, self)
     }
 
     /// Build on a listener the caller already owns — e.g. one received via
@@ -113,7 +130,7 @@ impl ServiceBuilder {
     /// non-blocking mode.
     pub fn build_with_listener(self, listener: UnixListener) -> Result<Server, Error> {
         listener.set_nonblocking(true)?;
-        Ok(Server::from_parts(listener, self))
+        Server::from_parts(listener, self)
     }
 }
 
@@ -127,6 +144,7 @@ pub struct Server {
     limits: Limits,
     slots: Vec<Slot>,
     uid_counts: HashMap<u32, usize>,
+    verify_sender_per_frame: bool,
 }
 
 impl AsFd for Server {
@@ -137,14 +155,41 @@ impl AsFd for Server {
 }
 
 impl Server {
-    fn from_parts(listener: UnixListener, builder: ServiceBuilder) -> Self {
-        Self {
+    fn from_parts(listener: UnixListener, builder: ServiceBuilder) -> Result<Self, Error> {
+        if builder.verify_sender_per_frame {
+            enable_pidfd_passing(listener.as_fd())?;
+        }
+        Ok(Self {
             listener,
             service: builder.service,
             authorizer: builder.authorizer,
             limits: builder.limits,
             slots: Vec::new(),
             uid_counts: HashMap::new(),
+            verify_sender_per_frame: builder.verify_sender_per_frame,
+        })
+    }
+
+    /// The process that connected, for [`Connection::accept_only_from`].
+    /// `None` refuses the peer: without a pidfd no read can be checked.
+    fn connecting_process(
+        &self,
+        stream: &std::os::unix::net::UnixStream,
+        cred: &Credentials,
+    ) -> Option<ProcessIdentity> {
+        let pidfd = cred.pidfd.as_ref()?;
+        let identity =
+            enable_pidfd_passing(stream.as_fd()).and_then(|()| ProcessIdentity::of(pidfd));
+        match identity {
+            Ok(identity) => Some(identity),
+            Err(e) => {
+                log::warn!(
+                    "{}: cannot check the senders of pid {}: {e}",
+                    self.service,
+                    cred.pid
+                );
+                None
+            }
         }
     }
 
@@ -179,13 +224,24 @@ impl Server {
                 );
                 continue;
             }
-            let count = self.uid_counts.entry(cred.uid).or_insert(0);
-            if *count >= self.limits.max_conns_per_uid {
+            let count = self.uid_counts.get(&cred.uid).copied().unwrap_or(0);
+            if count >= self.limits.max_conns_per_uid {
                 log::warn!("{}: uid {} exceeded connection cap", self.service, cred.uid);
                 continue;
             }
-            *count += 1;
-            let conn = Connection::from_stream(stream, self.limits.conn)?;
+            let expected_sender = if self.verify_sender_per_frame {
+                let Some(identity) = self.connecting_process(&stream, &cred) else {
+                    continue;
+                };
+                Some(identity)
+            } else {
+                None
+            };
+            let mut conn = Connection::from_stream(stream, self.limits.conn)?;
+            if let Some(identity) = expected_sender {
+                conn.accept_only_from(identity);
+            }
+            *self.uid_counts.entry(cred.uid).or_insert(0) += 1;
             let peer = Peer {
                 conn,
                 cred,
@@ -364,9 +420,25 @@ impl Server {
     /// Broadcast an event to every subscribed peer. Slow peers with a full
     /// outbox lose the event (events are lossy under pushback by design).
     pub fn emit<E: EventMsg>(&mut self, event: &E) -> Result<(), Error> {
+        self.emit_where(event, |_| true)
+    }
+
+    /// [`Server::emit`] to the subscribed peers `allowed` accepts, for example
+    /// only the callers whose grant includes the event.
+    pub fn emit_where<E: EventMsg>(
+        &mut self,
+        event: &E,
+        mut allowed: impl FnMut(Caller<'_>) -> bool,
+    ) -> Result<(), Error> {
         let payload = postcard::to_stdvec(event)?;
         for id in self.peer_ids() {
-            let subscribed = self.peer(id).is_some_and(|p| p.subs.contains(&E::SELECTOR));
+            let subscribed = self.peer(id).is_some_and(|p| {
+                p.subs.contains(&E::SELECTOR)
+                    && allowed(Caller {
+                        peer: id,
+                        credentials: &p.cred,
+                    })
+            });
             if !subscribed {
                 continue;
             }
@@ -381,6 +453,31 @@ impl Server {
         Ok(())
     }
 
+    /// Disconnect every peer `revoked` selects, for example when the grant
+    /// of its application is withdrawn. Returns the dropped peers, so the
+    /// caller can forget its own state for them.
+    pub fn drop_peers_where(&mut self, mut revoked: impl FnMut(Caller<'_>) -> bool) -> Vec<PeerId> {
+        let dropped: Vec<PeerId> = self
+            .peer_ids()
+            .into_iter()
+            .filter(|&id| {
+                self.peer(id).is_some_and(|p| {
+                    revoked(Caller {
+                        peer: id,
+                        credentials: &p.cred,
+                    })
+                })
+            })
+            .collect();
+        for &id in &dropped {
+            self.drop_peer(id);
+        }
+        dropped
+    }
+
+    /// Disconnect a peer at once and forget its subscriptions. The socket is
+    /// shut down, so the client sees the end of the stream even while an
+    /// event loop still holds a copy of its descriptor.
     pub fn drop_peer(&mut self, id: PeerId) {
         let Some(slot) = self.slots.get_mut(id.index as usize) else {
             return;
@@ -388,7 +485,8 @@ impl Server {
         if slot.generation != id.generation {
             return;
         }
-        if let Some(peer) = slot.peer.take() {
+        if let Some(mut peer) = slot.peer.take() {
+            peer.conn.poison();
             slot.generation = slot.generation.wrapping_add(1);
             if let Some(count) = self.uid_counts.get_mut(&peer.cred.uid) {
                 *count = count.saturating_sub(1);

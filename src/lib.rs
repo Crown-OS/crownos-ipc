@@ -11,6 +11,9 @@
 //! - **Zero-handshake.** Peers are authenticated by the kernel
 //!   (`SO_PEERCRED`) at `accept(2)`; the first frame a client writes is its
 //!   first request. Same-uid peers are allowed by default ([`Authorizer`]).
+//!   A `PeerHandler` gets the [`Caller`] of each request. With
+//!   [`ServiceBuilder::verify_sender_per_frame`] the server also drops a
+//!   peer when a process other than the one that connected writes to it.
 //!
 //! - **Rigid wire format.** A 20-byte binary header plus a
 //!   [postcard](https://postcard.jamesmunns.com)-encoded payload. Every
@@ -88,11 +91,14 @@ pub mod hash;
 #[doc(hidden)]
 pub mod blocking;
 
+mod ancillary;
+mod caller;
 mod client;
 mod conn;
 mod cred;
 mod error;
 mod frame;
+mod pidfd;
 mod proto;
 mod server;
 mod socket;
@@ -100,6 +106,7 @@ mod socket;
 // re-exported for macro-generated code and payload tooling
 pub use postcard;
 
+pub use caller::Caller;
 pub use client::{Client, Pending};
 pub use conn::{ConnLimits, Connection, Interest, Message};
 pub use cred::{Authorizer, Credentials};

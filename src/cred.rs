@@ -6,17 +6,17 @@ pub struct Credentials {
     pub uid: u32,
     pub gid: u32,
     pub pid: i32,
-    /// Best-effort pidfd for the peer. Advisory metadata only (exe, cgroup
-    /// lookup, death watching) — authorization decisions use `uid`/`gid`,
-    /// never the reusable `pid`.
+    /// The pidfd of the process that connected, from `SO_PEERPIDFD`, so it
+    /// cannot name a later process that reuses the pid. `None` when the
+    /// process exited before accept. Use it, not `pid`, to look up the exe or
+    /// the cgroup of the peer.
     pub pidfd: Option<OwnedFd>,
 }
 
 impl Credentials {
     pub(crate) fn from_socket(fd: impl AsFd) -> std::io::Result<Self> {
         let ucred = rustix::net::sockopt::socket_peercred(&fd)?;
-        let pidfd =
-            rustix::process::pidfd_open(ucred.pid, rustix::process::PidfdFlags::empty()).ok();
+        let pidfd = crate::pidfd::peer_pidfd(fd.as_fd(), Some(ucred.pid)).ok();
         Ok(Self {
             uid: ucred.uid.as_raw(),
             gid: ucred.gid.as_raw(),

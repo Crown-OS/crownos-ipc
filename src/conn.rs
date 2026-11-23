@@ -1,17 +1,16 @@
 use std::collections::VecDeque;
-use std::io::{IoSlice, IoSliceMut};
+use std::io::IoSlice;
 use std::mem::MaybeUninit;
 use std::net::Shutdown;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
-use rustix::net::{
-    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
-};
+use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 
+use crate::ancillary;
 use crate::error::Error;
 use crate::frame::{HEADER_LEN, Header, Kind, MAX_FDS_PER_MSG, MAX_FRAME};
+use crate::pidfd::ProcessIdentity;
 
 const READ_CHUNK: usize = 64 * 1024;
 /// Received fds not yet claimed by a parsed frame.
@@ -71,6 +70,7 @@ pub struct Connection {
     outbox_bytes: usize,
     limits: ConnLimits,
     closed: bool,
+    expected_sender: Option<ProcessIdentity>,
 }
 
 impl AsFd for Connection {
@@ -92,7 +92,23 @@ impl Connection {
             outbox_bytes: 0,
             limits,
             closed: false,
+            expected_sender: None,
         })
+    }
+
+    /// Accept bytes only when the kernel says `sender` wrote them. The socket
+    /// must pass pidfds (`SO_PASSPIDFD`).
+    pub(crate) fn accept_only_from(&mut self, sender: ProcessIdentity) {
+        self.expected_sender = Some(sender);
+    }
+
+    fn is_from_expected_sender(&self, sender_pidfd: Option<&OwnedFd>) -> bool {
+        let Some(expected) = self.expected_sender else {
+            return true;
+        };
+        sender_pidfd
+            .and_then(|pidfd| ProcessIdentity::of(pidfd).ok())
+            .is_some_and(|sender| sender.is_same_process(expected))
     }
 
     pub fn is_closed(&self) -> bool {
@@ -113,7 +129,7 @@ impl Connection {
 
     /// Poison the connection: everything queued (including received fds) is
     /// dropped and the socket is shut down. Used on any protocol violation.
-    fn poison(&mut self) {
+    pub(crate) fn poison(&mut self) {
         self.closed = true;
         self.fd_queue.clear();
         self.inbox.clear();
@@ -133,43 +149,33 @@ impl Connection {
             if self.outbox_full() || self.inbox.len() >= self.limits.max_inbox {
                 break;
             }
-            let mut space =
-                [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS_PER_MSG))];
-            let mut control = RecvAncillaryBuffer::new(&mut space);
-            let mut iov = [IoSliceMut::new(&mut self.scratch)];
-            let recv = match recvmsg(
-                &self.stream,
-                &mut iov,
-                &mut control,
-                RecvFlags::CMSG_CLOEXEC,
-            ) {
-                Ok(r) => r,
-                Err(rustix::io::Errno::WOULDBLOCK) => break,
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(rustix::io::Errno::CONNRESET) => {
+            let received = match ancillary::receive(self.stream.as_fd(), &mut self.scratch) {
+                Ok(received) => received,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
                     self.closed = true;
                     break;
                 }
                 Err(e) => {
                     self.poison();
-                    return Err(Error::Io(e.into()));
+                    return Err(Error::Io(e));
                 }
             };
-            let truncated = recv.flags.contains(rustix::net::ReturnFlags::CTRUNC);
-            for msg in control.drain() {
-                if let RecvAncillaryMessage::ScmRights(fds) = msg {
-                    self.fd_queue.extend(fds);
-                }
-            }
-            if truncated || self.fd_queue.len() > FD_QUEUE_CAP {
+            self.fd_queue.extend(received.fds);
+            if received.truncated || self.fd_queue.len() > FD_QUEUE_CAP {
                 self.poison();
                 return Err(Error::Malformed("ancillary data overflow"));
             }
-            if recv.bytes == 0 {
+            if received.bytes > 0 && !self.is_from_expected_sender(received.sender_pidfd.as_ref()) {
+                self.poison();
+                return Err(Error::Malformed("bytes from a process other than the peer"));
+            }
+            if received.bytes == 0 {
                 self.closed = true;
                 break;
             }
-            self.rx.extend_from_slice(&self.scratch[..recv.bytes]);
+            self.rx.extend_from_slice(&self.scratch[..received.bytes]);
             self.parse_frames()?;
         }
         Ok(self.inbox.len())
