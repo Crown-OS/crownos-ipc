@@ -70,6 +70,7 @@ pub struct Connection {
     outbox_bytes: usize,
     limits: ConnLimits,
     closed: bool,
+    write_closed: bool,
     expected_sender: Option<ProcessIdentity>,
 }
 
@@ -92,6 +93,7 @@ impl Connection {
             outbox_bytes: 0,
             limits,
             closed: false,
+            write_closed: false,
             expected_sender: None,
         })
     }
@@ -253,7 +255,7 @@ impl Connection {
         payload: &[u8],
         fds: Vec<OwnedFd>,
     ) -> Result<(), Error> {
-        if self.closed {
+        if self.closed || self.write_closed {
             return Err(Error::Disconnected);
         }
         if payload.len() > self.limits.max_frame as usize {
@@ -286,6 +288,22 @@ impl Connection {
 
     /// Flush the outbox as far as the kernel allows.
     pub fn handle_writable(&mut self) -> Result<(), Error> {
+        self.flush_outbox().inspect_err(|_| self.closed = true)
+    }
+
+    /// A client can send its last notification and exit with a reply still
+    /// queued. Release backpressure and let the read half reach EOF normally.
+    pub(crate) fn flush_server_outbox(&mut self) -> Result<(), Error> {
+        self.flush_outbox().inspect_err(|error| {
+            if matches!(error, Error::Disconnected) {
+                self.write_closed = true;
+                self.outbox.clear();
+                self.outbox_bytes = 0;
+            }
+        })
+    }
+
+    fn flush_outbox(&mut self) -> Result<(), Error> {
         if self.closed {
             return Err(Error::Disconnected);
         }
@@ -320,7 +338,6 @@ impl Connection {
                 Err(rustix::io::Errno::WOULDBLOCK) => break,
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(rustix::io::Errno::PIPE | rustix::io::Errno::CONNRESET) => {
-                    self.closed = true;
                     return Err(Error::Disconnected);
                 }
                 Err(e) => {

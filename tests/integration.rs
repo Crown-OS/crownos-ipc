@@ -89,6 +89,38 @@ impl MethodMsg for Shutdown {
     const FD_COUNT: usize = 0;
 }
 
+#[test]
+fn failed_reply_keeps_the_remaining_requests_readable() -> Result<(), Error> {
+    let directory = test_dir();
+    let mut server = ServiceBuilder::new("testsvc")
+        .directory(&directory)
+        .build()?;
+    let mut client = Client::connect_in(&directory, "testsvc")?;
+    let peer = server.accept()?.ok_or(Error::Disconnected)?;
+    let _first = client.start_request::<Fail>(&Fail, vec![])?;
+    server.handle_readable(peer)?;
+    let request = server.next_request(peer).ok_or(Error::Disconnected)?;
+    let _subscription = client.subscribe::<Ping>()?;
+    let _last = client.start_request::<Shutdown>(&Shutdown, vec![])?;
+    drop(client);
+
+    assert!(matches!(
+        server.reply(peer, request.req_id, &[], vec![]),
+        Err(Error::Disconnected)
+    ));
+    assert!(
+        server
+            .peer_interest(peer)
+            .is_some_and(|io| io.read && !io.write)
+    );
+    server.handle_readable(peer)?;
+    let last = server.next_request(peer).ok_or(Error::Disconnected)?;
+    assert_eq!(last.selector, Shutdown::SELECTOR);
+    assert!(server.next_request(peer).is_none());
+    assert!(server.reap(peer));
+    Ok(())
+}
+
 /// Serve `testsvc` on a background thread until a `Shutdown` request arrives.
 fn spawn_server(
     dir: PathBuf,

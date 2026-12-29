@@ -322,17 +322,24 @@ impl Server {
         }
     }
 
+    /// Flush queued replies. A peer that stopped reading may still have
+    /// inbound messages. Keep pumping it until the read side reaches EOF.
     pub fn handle_writable(&mut self, id: PeerId) -> Result<(), Error> {
+        match self.flush_peer(id) {
+            Err(Error::Disconnected) if self.peer(id).is_some() => Ok(()),
+            result => result,
+        }
+    }
+
+    fn flush_peer(&mut self, id: PeerId) -> Result<(), Error> {
         let Some(peer) = self.peer_mut(id) else {
             return Err(Error::Disconnected);
         };
-        match peer.conn.handle_writable() {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.drop_peer(id);
-                Err(e)
-            }
+        let result = peer.conn.flush_server_outbox();
+        if !matches!(result, Ok(()) | Err(Error::Disconnected)) {
+            self.drop_peer(id);
         }
+        result
     }
 
     /// Next application request (`Request` or `Notify`) from a peer.
@@ -343,26 +350,29 @@ impl Server {
             let max_subs = self.limits.max_subscriptions;
             let peer = self.peer_mut(id)?;
             let msg = peer.conn.next_message()?;
-            match msg.kind {
+            let response = match msg.kind {
                 Kind::Request | Kind::Notify => return Some(msg),
                 Kind::Subscribe => {
                     if peer.subs.len() >= max_subs {
                         let err = RemoteError::new(RemoteError::LIMIT, "subscription cap reached");
-                        self.reply_err(id, msg.req_id, &err).ok()?;
+                        self.reply_err(id, msg.req_id, &err)
                     } else {
                         peer.subs.insert(msg.selector);
-                        self.reply(id, msg.req_id, &[], vec![]).ok()?;
+                        self.reply(id, msg.req_id, &[], vec![])
                     }
                 }
                 Kind::Unsubscribe => {
                     peer.subs.remove(&msg.selector);
-                    self.reply(id, msg.req_id, &[], vec![]).ok()?;
+                    self.reply(id, msg.req_id, &[], vec![])
                 }
                 Kind::Reply | Kind::Error | Kind::Event => {
                     log::warn!("{}: peer sent server-only frame; dropping it", self.service);
                     self.drop_peer(id);
                     return None;
                 }
+            };
+            if !matches!(response, Ok(()) | Err(Error::Disconnected)) {
+                return None;
             }
         }
     }
@@ -410,13 +420,7 @@ impl Server {
         };
         peer.conn.send(kind, selector, req_id, payload, fds)?;
         // opportunistic flush keeps latency low without extra interest churn
-        match peer.conn.handle_writable() {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.drop_peer(id);
-                Err(e)
-            }
-        }
+        self.flush_peer(id)
     }
 
     /// Broadcast an event to every subscribed peer. Slow peers with a full
@@ -449,7 +453,7 @@ impl Server {
                 Err(Error::Backpressure) => {
                     log::warn!("{}: dropping event for slow peer", self.service);
                 }
-                Err(_) => {} // peer already removed by send_to
+                Err(_) => {}
             }
         }
         Ok(())
