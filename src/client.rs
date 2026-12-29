@@ -82,7 +82,13 @@ impl Client {
     /// Pump inbound frames: replies resolve their [`Pending`] slot, events
     /// queue for [`Client::next_event`].
     pub fn handle_readable(&mut self) -> Result<(), Error> {
+        self.read_batch().map(drop)
+    }
+
+    /// Returns false if the inbox filled before the socket was drained.
+    pub(crate) fn read_batch(&mut self) -> Result<bool, Error> {
         self.conn.handle_readable()?;
+        let drained = self.conn.interest().read || self.conn.is_closed();
         while let Some(msg) = self.conn.next_message() {
             match msg.kind {
                 Kind::Reply => {
@@ -108,7 +114,7 @@ impl Client {
                 }
             }
         }
-        Ok(())
+        Ok(drained)
     }
 
     fn alloc_req(&mut self) -> u32 {

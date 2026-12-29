@@ -138,6 +138,19 @@ impl Connection {
         let _ = self.stream.shutdown(Shutdown::Both);
     }
 
+    // Leave excess frames in the socket so the next readiness notification
+    // can deliver them. Each free slot can hold at least one header. Only the
+    // first frame can already have a known payload size.
+    fn read_capacity(&self) -> Result<usize, Error> {
+        let slots = self.limits.max_inbox - self.inbox.len();
+        let payload = match self.rx.first_chunk::<HEADER_LEN>() {
+            Some(header) => Header::decode(header)?.len as usize,
+            None => 0,
+        };
+        let bytes = slots.saturating_mul(HEADER_LEN).saturating_add(payload);
+        Ok((bytes - self.rx.len()).min(self.scratch.len()))
+    }
+
     /// Drain the socket into complete messages. Returns how many messages
     /// are now queued. Reads nothing while the outbox is full (backpressure)
     /// or the inbox is at capacity.
@@ -149,19 +162,21 @@ impl Connection {
             if self.outbox_full() || self.inbox.len() >= self.limits.max_inbox {
                 break;
             }
-            let received = match ancillary::receive(self.stream.as_fd(), &mut self.scratch) {
-                Ok(received) => received,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
-                    self.closed = true;
-                    break;
-                }
-                Err(e) => {
-                    self.poison();
-                    return Err(Error::Io(e));
-                }
-            };
+            let capacity = self.read_capacity()?;
+            let received =
+                match ancillary::receive(self.stream.as_fd(), &mut self.scratch[..capacity]) {
+                    Ok(received) => received,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                        self.closed = true;
+                        break;
+                    }
+                    Err(e) => {
+                        self.poison();
+                        return Err(Error::Io(e));
+                    }
+                };
             self.fd_queue.extend(received.fds);
             if received.truncated || self.fd_queue.len() > FD_QUEUE_CAP {
                 self.poison();

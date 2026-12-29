@@ -71,8 +71,10 @@ impl AsyncClient {
     pub async fn pump(&mut self) -> Result<(), Error> {
         self.flush().await?;
         let mut guard = self.watcher.readable().await.map_err(Error::Io)?;
-        guard.clear_ready_matching(Ready::READABLE);
-        self.client.handle_readable()
+        if self.client.read_batch()? {
+            guard.clear_ready_matching(Ready::READABLE);
+        }
+        Ok(())
     }
 
     /// Resolve an already-started request.
@@ -188,7 +190,13 @@ where
                 if interest.read
                     && let Poll::Ready(Ok(mut guard)) = watcher.poll_read_ready(cx)
                 {
-                    guard.clear_ready_matching(Ready::READABLE);
+                    // A full inbox leaves data in the socket. Keep this edge
+                    // until dispatch makes room to finish the read.
+                    if server.handle_readable(id).is_ok()
+                        && server.peer_interest(id).is_some_and(|next| next.read)
+                    {
+                        guard.clear_ready_matching(Ready::READABLE);
+                    }
                     readable = true;
                 }
                 if interest.write
@@ -232,10 +240,6 @@ where
                 continue;
             }
             if readable {
-                if server.handle_readable(id).is_err() {
-                    watchers.remove(&id);
-                    continue;
-                }
                 while let Some(msg) = server.next_request(id) {
                     if !dispatch(server, id, msg)? {
                         return Ok(());

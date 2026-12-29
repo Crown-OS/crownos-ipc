@@ -32,6 +32,69 @@ fn test_dir() -> TestDirectory {
     test_directory("tok")
 }
 
+#[tokio::test]
+async fn buffered_events_resume_without_a_second_write() -> Result<(), Box<dyn std::error::Error>> {
+    use crownos_ipc::{Client, ConnLimits, Connection, EventMsg, Kind};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let (encoder, mut output) = UnixStream::pair()?;
+    let limits = ConnLimits::default();
+    let mut sender = Connection::from_stream(encoder, limits)?;
+    let data = postcard::to_stdvec(&tokproto::Tick { n: 7 })?;
+    sender.send(Kind::Event, tokproto::Tick::SELECTOR, 0, &data, vec![])?;
+    sender.handle_writable()?;
+    drop(sender);
+    let mut event = Vec::new();
+    output.read_to_end(&mut event)?;
+
+    let (mut producer, consumer) = UnixStream::pair()?;
+    let mut client = AsyncClient::new(Client::from_stream(consumer)?)?;
+    let count = limits.max_inbox + 1;
+    producer.write_all(&event.repeat(count))?;
+    let receive = async {
+        for _ in 0..count {
+            assert_eq!(client.next_event::<tokproto::Tick>().await?.n, 7);
+        }
+        Ok::<_, crownos_ipc::Error>(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), receive).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_single_readiness_edge_drains_a_pipeline_with_one_inbox_slot()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = test_dir();
+    let mut limits = crownos_ipc::Limits::default();
+    limits.conn.max_inbox = 1;
+    let mut server = ServiceBuilder::new("toktest")
+        .directory(&directory)
+        .limits(limits)
+        .build()?;
+    let mut client = crownos_ipc::Client::connect_in(&directory, "toktest")?;
+    let mut pending = Vec::new();
+    for value in 1..=3 {
+        pending.push(
+            client.start_request::<tokproto::double>(&tokproto::double { x: value }, vec![])?,
+        );
+    }
+
+    let mut handler = H { stop: false };
+    let mut received = 0;
+    let serving = serve(&mut server, |server, peer, request| {
+        tokproto::dispatch(&mut handler, server, peer, request)?;
+        received += 1;
+        Ok(received < pending.len())
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), serving).await??;
+    client.handle_readable()?;
+    for (request, expected) in pending.iter().zip([2, 4, 6]) {
+        assert_eq!(client.take(request)?, Some(expected));
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tokio_call_and_events() {
     let dir = test_dir();
