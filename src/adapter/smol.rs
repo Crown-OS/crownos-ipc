@@ -109,12 +109,19 @@ impl AsyncClient {
 
 /// Drive a [`Server`] on a smol / async-io executor. `dispatch` receives
 /// each application message and ends the loop by returning `Ok(false)`.
+/// Call `serve` again to resume with the next message on existing connections.
 pub async fn serve<F>(server: &mut Server, mut dispatch: F) -> Result<(), Error>
 where
     F: FnMut(&mut Server, PeerId, crate::Message) -> Result<bool, Error>,
 {
     let listener = watcher_for(&*server)?;
     let mut watchers: HashMap<PeerId, Async<OwnedFd>> = HashMap::new();
+    if !server.resume(&mut dispatch, |id, fd| {
+        watchers.insert(id, watcher_for(fd)?);
+        Ok(())
+    })? {
+        return Ok(());
+    }
     loop {
         let (accept_ready, ready) = poll_fn(|cx| {
             let mut any = false;
@@ -167,10 +174,8 @@ where
                     watchers.remove(&id);
                     continue;
                 }
-                while let Some(msg) = server.next_request(id) {
-                    if !dispatch(server, id, msg)? {
-                        return Ok(());
-                    }
+                if !server.dispatch_queued(id, &mut dispatch)? {
+                    return Ok(());
                 }
             }
             if server.reap(id) || server.peer_interest(id).is_none() {

@@ -126,6 +126,7 @@ impl AsyncClient {
 /// Drive a [`Server`] on the tokio runtime. `dispatch` receives each
 /// application message (generated `dispatch` functions slot in directly)
 /// and ends the loop by returning `Ok(false)`.
+/// Call `serve` again to resume with the next message on existing connections.
 pub async fn serve<F>(server: &mut Server, dispatch: F) -> Result<(), Error>
 where
     F: FnMut(&mut Server, PeerId, crate::Message) -> Result<bool, Error>,
@@ -159,6 +160,12 @@ where
 {
     let listener = watcher_for(&*server)?;
     let mut watchers: HashMap<PeerId, AsyncFd<OwnedFd>> = HashMap::new();
+    if !server.resume(&mut dispatch, |id, fd| {
+        watchers.insert(id, watcher_for(fd)?);
+        Ok(())
+    })? {
+        return Ok(());
+    }
     let mut outbox_open = true;
     loop {
         let (accept_ready, ready, outgoing) = poll_fn(|cx| {
@@ -230,10 +237,8 @@ where
             }
         }
         for id in ready {
-            while let Some(msg) = server.next_request(id) {
-                if !dispatch(server, id, msg)? {
-                    return Ok(());
-                }
+            if !server.dispatch_queued(id, &mut dispatch)? {
+                return Ok(());
             }
             if server.reap(id) {
                 watchers.remove(&id);

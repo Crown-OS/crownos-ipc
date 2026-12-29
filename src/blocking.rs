@@ -45,11 +45,15 @@ pub(crate) fn poll_once(
 /// `dispatch` returns `Ok(false)`.
 ///
 /// `dispatch` gets each `Request`/`Notify` message; generated protocol
-/// dispatch functions slot in directly.
+/// dispatch functions slot in directly. Call `serve` again to resume with
+/// the next message on existing connections.
 pub fn serve<F>(server: &mut Server, mut dispatch: F) -> Result<(), Error>
 where
     F: FnMut(&mut Server, PeerId, crate::Message) -> Result<bool, Error>,
 {
+    if !server.resume(&mut dispatch, |_, _| Ok(()))? {
+        return Ok(());
+    }
     loop {
         let peers = server.peer_ids();
         let mut fds = Vec::with_capacity(peers.len() + 1);
@@ -98,10 +102,8 @@ where
             {
                 continue;
             }
-            while let Some(msg) = server.next_request(id) {
-                if !dispatch(server, id, msg)? {
-                    return Ok(());
-                }
+            if !server.dispatch_queued(id, &mut dispatch)? {
+                return Ok(());
             }
             server.reap(id);
         }

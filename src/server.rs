@@ -388,6 +388,39 @@ impl Server {
         }
     }
 
+    pub(crate) fn dispatch_queued(
+        &mut self,
+        id: PeerId,
+        dispatch: &mut impl FnMut(&mut Server, PeerId, Message) -> Result<bool, Error>,
+    ) -> Result<bool, Error> {
+        while let Some(message) = self.next_request(id) {
+            if !dispatch(self, id, message)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    // The last serve loop can stop after a single request. Messages already
+    // in the inbox do not generate another socket readiness event.
+    pub(crate) fn resume(
+        &mut self,
+        dispatch: &mut impl FnMut(&mut Server, PeerId, Message) -> Result<bool, Error>,
+        mut watch: impl FnMut(PeerId, BorrowedFd<'_>) -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        for id in self.peer_ids() {
+            if !self.dispatch_queued(id, dispatch)? {
+                return Ok(false);
+            }
+            if !self.reap(id)
+                && let Some(fd) = self.peer_fd(id)
+            {
+                watch(id, fd)?;
+            }
+        }
+        Ok(true)
+    }
+
     /// True if the peer reached EOF and everything it sent has been drained;
     /// the peer is removed. Call after exhausting [`Server::next_request`].
     pub fn reap(&mut self, id: PeerId) -> bool {

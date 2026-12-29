@@ -1,5 +1,7 @@
 //! A client can send its last messages and exit before the server writes to it.
 
+#[path = "server_close/restart.rs"]
+mod restart;
 mod support;
 
 use std::sync::mpsc;
@@ -137,8 +139,7 @@ fn failed_emit_keeps_the_final_messages_of_an_exited_subscriber() -> Result<(), 
     Ok(())
 }
 
-/// `blocking::serve` has no timeout, so it runs on a thread that a failed
-/// test leaves behind.
+/// A stalled serve loop must not block the test process.
 fn within_deadline(
     scenario: impl FnOnce() -> Result<(), Error> + Send + 'static,
 ) -> Result<(), Error> {
