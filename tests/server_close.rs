@@ -50,6 +50,46 @@ fn send_values_and_exit(mut client: Client) -> Result<(), Error> {
     Ok(())
 }
 
+fn with_final_messages(
+    check: impl FnOnce(&mut Server, PeerId) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let (directory, mut server) = bind(Limits::default())?;
+    let client = Client::connect_in(&directory, transfer::SERVICE)?;
+    let peer = server.accept()?.ok_or(Error::Disconnected)?;
+    send_values_and_exit(client)?;
+    server.handle_readable(peer)?;
+    assert!(
+        server
+            .peer_interest(peer)
+            .is_some_and(|io| !io.read && !io.write)
+    );
+
+    let mut delivered = Recorder::default();
+    let first = server.next_request(peer).ok_or(Error::Disconnected)?;
+    transfer::dispatch(&mut delivered, &mut server, peer, first)?;
+    check(&mut server, peer)?;
+    while let Some(message) = server.next_request(peer) {
+        transfer::dispatch(&mut delivered, &mut server, peer, message)?;
+    }
+    assert_eq!(delivered.0, VALUES);
+    assert!(server.reap(peer));
+    assert!(server.peer_interest(peer).is_none());
+    Ok(())
+}
+
+#[test]
+fn reap_waits_for_the_last_queued_message() -> Result<(), Error> {
+    with_final_messages(|server, peer| {
+        assert!(!server.reap(peer));
+        Ok(())
+    })
+}
+
+#[test]
+fn repeated_readiness_after_eof_keeps_the_remaining_messages() -> Result<(), Error> {
+    with_final_messages(|server, peer| server.handle_readable(peer))
+}
+
 #[test]
 fn failed_emit_keeps_the_final_messages_of_an_exited_subscriber() -> Result<(), Error> {
     let mut limits = Limits::default();

@@ -75,6 +75,8 @@ impl Client {
         self.conn.interest()
     }
 
+    /// Flush queued requests. An error closes the connection. Replies and
+    /// events that were already read stay available.
     pub fn handle_writable(&mut self) -> Result<(), Error> {
         self.conn.handle_writable()
     }

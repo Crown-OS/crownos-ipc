@@ -1387,8 +1387,8 @@ footer {
             <text class="t-s" x="684" y="282">Event</text>
 
             <line class="svg-rule" x1="18" y1="288" x2="762" y2="288"></line>
-            <text class="t-l" x="18" y="310">EWOULDBLOCK ends a pump; EINTR retries; EPIPE and ECONNRESET mark the connection closed without poisoning,</text>
-            <text class="t-l" x="18" y="328">so frames already parsed into the inbox stay readable after the peer has gone.</text>
+            <text class="t-l" x="18" y="310">EWOULDBLOCK ends a pump. EINTR retries. On EPIPE or ECONNRESET during a write, a client closes.</text>
+            <text class="t-l" x="18" y="328">A server drops its outbox and keeps reading until EOF. Both sides can drain their inbox.</text>
           </svg>
         </div>
         <figcaption>
@@ -1402,12 +1402,19 @@ footer {
       <h3>Poison versus close</h3>
       <p>
         The two failure modes are deliberately distinct. <strong>Close</strong> is the peer going
-        away normally — EOF, <code>EPIPE</code>, <code>ECONNRESET</code>. Queues are left intact so
+        away normally — EOF, <code>EPIPE</code>, <code>ECONNRESET</code>. The inbox is left intact so
         already-parsed messages can still be drained. <strong>Poison</strong> is a protocol
         violation: the inbox, outbox and descriptor queue are all cleared, every held descriptor is
         closed, and the socket is shut down in both directions. Nothing a misbehaving peer sent is
         ever acted on after the violation is detected.
       </p>
+      <p>
+        When a peer stops reading, the two sides handle a failed write differently.
+      </p>
+      <ul class="notes">
+        <li><strong>Client</strong> — The connection closes at once. The client keeps replies and events it already read. It stops reading the socket.</li>
+        <li><strong>Server</strong> — The server discards its outbox for this peer and keeps reading until EOF. A client can send its last messages and exit without waiting for a reply.</li>
+      </ul>
     </section>
 
     <!-- ══════════ 11 ══════════ -->
@@ -1572,11 +1579,20 @@ server.handle_readable(id)?;            <span class="c">// fill the inbox</span>
 server.reap(id);                        <span class="c">// true once EOF is drained; peer removed</span></pre>
 
       <p>
-        <code>handle_readable</code> and <code>handle_writable</code> remove the peer themselves on
-        error, so a caller that gets an <code>Err</code> only has to deregister its event source —
-        there is no window where the loop and the server disagree about who is connected.
-        <code>reply</code> and <code>reply_err</code> flush opportunistically, which keeps
-        request/reply latency at one syscall in the common case where the socket is writable.
+        If <code>handle_readable</code> or <code>handle_writable</code> returns an error, the
+        server has removed the peer. Deregister its event source. When a client stops reading,
+        <code>handle_writable</code> discards the queued replies and returns <code>Ok</code>.
+        Keep reading until EOF. Drain <code>next_request</code> after each read, even if the
+        socket no longer needs polling. Repeated readiness events preserve the inbox, and
+        <code>reap</code> waits for the last message to leave it before removing the peer.
+      </p>
+      <p>
+        <code>reply</code> and <code>reply_err</code> try to flush the reply at once. They can
+        return <code>Err(Disconnected)</code> while the peer is still registered. Keep its event
+        source while <code>peer_interest</code> returns <code>Some</code>. Returning an error
+        from the dispatch closure stops the whole serve loop. The generated <code>dispatch</code>
+        functions ignore a failed reply. <code>emit</code> skips a subscriber that stopped
+        reading and continues to serve the other subscribers.
       </p>
     </section>
 
@@ -1830,7 +1846,7 @@ ipc.emit(&amp;crownpad::Visibility { visible: <span class="kw">true</span> })?;<
             <tr><td class="mono">Malformed</td><td>A protocol violation. Always accompanied by a poisoned connection.</td><td>no</td></tr>
             <tr><td class="mono">Decode</td><td>A payload did not match the shape its selector claimed.</td><td>no</td></tr>
             <tr><td class="mono">Unauthorized</td><td>The authorizer refused this uid.</td><td>no</td></tr>
-            <tr><td class="mono">Disconnected</td><td>Peer gone, or the handle is stale.</td><td>yes — reconnect</td></tr>
+            <tr><td class="mono">Disconnected</td><td>Peer gone, no longer reading, or the handle is stale.</td><td>yes — reconnect</td></tr>
             <tr><td class="mono">Backpressure</td><td>The bounded outbox is full.</td><td>yes — flush and retry</td></tr>
             <tr><td class="mono">Timeout</td><td>A blocking wait passed its deadline.</td><td>yes</td></tr>
             <tr><td class="mono">Remote</td><td>Wraps a <code>RemoteError</code> from the other end.</td><td>application's call</td></tr>

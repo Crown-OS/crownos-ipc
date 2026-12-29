@@ -309,10 +309,16 @@ impl Server {
 
     /// Pump inbound data for one peer. On any error the peer is removed and
     /// the error returned — the caller only needs to deregister its source.
+    ///
+    /// Drain [`Server::next_request`] after each call. After EOF, repeated
+    /// readiness events leave queued messages available for dispatch.
     pub fn handle_readable(&mut self, id: PeerId) -> Result<(), Error> {
         let Some(peer) = self.peer_mut(id) else {
             return Err(Error::Disconnected);
         };
+        if peer.conn.is_closed() && peer.conn.has_messages() {
+            return Ok(());
+        }
         match peer.conn.handle_readable() {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -322,8 +328,13 @@ impl Server {
         }
     }
 
-    /// Flush queued replies. A peer that stopped reading may still have
-    /// inbound messages. Keep pumping it until the read side reaches EOF.
+    /// Flush queued replies and events. On an error the peer is removed, as
+    /// with [`Server::handle_readable`].
+    ///
+    /// `Ok` does not mean that the client received the data. When the client
+    /// no longer reads, the queue is discarded and the peer stays registered,
+    /// because its last messages can still be in the socket. Continue to pump
+    /// the peer until [`Server::reap`] removes it.
     pub fn handle_writable(&mut self, id: PeerId) -> Result<(), Error> {
         match self.flush_peer(id) {
             Err(Error::Disconnected) if self.peer(id).is_some() => Ok(()),
@@ -383,7 +394,7 @@ impl Server {
         let Some(peer) = self.peer(id) else {
             return true;
         };
-        if peer.conn.is_closed() {
+        if peer.conn.is_closed() && !peer.conn.has_messages() {
             self.drop_peer(id);
             true
         } else {
@@ -391,6 +402,18 @@ impl Server {
         }
     }
 
+    /// Queue the reply to request `req_id` and flush what the socket accepts.
+    ///
+    /// `Ok` does not mean that the client received the reply.
+    /// [`Error::Disconnected`] means that the client no longer reads or
+    /// the peer is already removed. While
+    /// [`Server::peer_interest`] returns `Some`, the last messages of the
+    /// client can still arrive. Keep the event source, and pump the peer until
+    /// [`Server::reap`] removes it.
+    ///
+    /// The serve loops of this crate stop when `dispatch` returns an error.
+    /// Do not use `?` on this result there, or one client that exits early
+    /// stops the service for all clients.
     pub fn reply(
         &mut self,
         id: PeerId,
@@ -401,6 +424,8 @@ impl Server {
         self.send_to(id, Kind::Reply, 0, req_id, payload, fds)
     }
 
+    /// Answer request `req_id` with an application error. The result has the
+    /// same meaning as for [`Server::reply`].
     pub fn reply_err(&mut self, id: PeerId, req_id: u32, err: &RemoteError) -> Result<(), Error> {
         let payload = postcard::to_stdvec(err)?;
         self.send_to(id, Kind::Error, 0, req_id, &payload, vec![])
@@ -425,6 +450,8 @@ impl Server {
 
     /// Broadcast an event to every subscribed peer. Slow peers with a full
     /// outbox lose the event (events are lossy under pushback by design).
+    /// A subscriber that no longer reads is not an error. It stays registered
+    /// until its last messages are drained.
     pub fn emit<E: EventMsg>(&mut self, event: &E) -> Result<(), Error> {
         self.emit_where(event, |_| true)
     }

@@ -117,6 +117,10 @@ impl Connection {
         self.closed
     }
 
+    pub(crate) fn has_messages(&self) -> bool {
+        !self.inbox.is_empty()
+    }
+
     fn outbox_full(&self) -> bool {
         self.outbox.len() >= self.limits.max_outbox_frames
             || self.outbox_bytes >= self.limits.max_outbox_bytes
@@ -286,7 +290,11 @@ impl Connection {
         Ok(())
     }
 
-    /// Flush the outbox as far as the kernel allows.
+    /// Flush the outbox as far as the kernel allows. Any error closes the
+    /// connection, and no more data is read. After [`Error::Disconnected`] the
+    /// messages that were already read stay available. A
+    /// [`Server`](crate::Server) peer reads on after a failed write. See
+    /// [`Server::handle_writable`](crate::Server::handle_writable).
     pub fn handle_writable(&mut self) -> Result<(), Error> {
         self.flush_outbox().inspect_err(|_| self.closed = true)
     }
