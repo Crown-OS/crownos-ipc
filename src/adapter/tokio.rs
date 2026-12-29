@@ -178,15 +178,24 @@ where
                 accept = true;
                 any = true;
             }
-            let mut ready: Vec<(PeerId, bool, bool)> = Vec::new();
+            let mut ready = Vec::new();
             for (&id, watcher) in &watchers {
                 let Some(interest) = server.peer_interest(id) else {
-                    ready.push((id, false, false));
-                    any = true;
+                    ready.push(id);
                     continue;
                 };
-                let mut readable = false;
-                let mut writable = false;
+                // Reading EOF closes the connection. Flush queued replies first
+                // so a stale write cannot discard the last incoming messages.
+                if interest.write
+                    && let Poll::Ready(Ok(mut guard)) = watcher.poll_write_ready(cx)
+                {
+                    guard.clear_ready_matching(Ready::WRITABLE);
+                    any = true;
+                    if server.handle_writable(id).is_err() {
+                        ready.push(id);
+                        continue;
+                    }
+                }
                 if interest.read
                     && let Poll::Ready(Ok(mut guard)) = watcher.poll_read_ready(cx)
                 {
@@ -197,20 +206,10 @@ where
                     {
                         guard.clear_ready_matching(Ready::READABLE);
                     }
-                    readable = true;
-                }
-                if interest.write
-                    && let Poll::Ready(Ok(mut guard)) = watcher.poll_write_ready(cx)
-                {
-                    guard.clear_ready_matching(Ready::WRITABLE);
-                    writable = true;
-                }
-                if readable || writable {
-                    ready.push((id, readable, writable));
-                    any = true;
+                    ready.push(id);
                 }
             }
-            if any {
+            if any || !ready.is_empty() {
                 Poll::Ready((accept, ready, outgoing))
             } else {
                 Poll::Pending
@@ -230,23 +229,13 @@ where
                 watchers.insert(id, watcher_for(fd)?);
             }
         }
-        for (id, readable, writable) in ready {
-            if server.peer_interest(id).is_none() {
-                watchers.remove(&id);
-                continue;
-            }
-            if writable && server.handle_writable(id).is_err() {
-                watchers.remove(&id);
-                continue;
-            }
-            if readable {
-                while let Some(msg) = server.next_request(id) {
-                    if !dispatch(server, id, msg)? {
-                        return Ok(());
-                    }
+        for id in ready {
+            while let Some(msg) = server.next_request(id) {
+                if !dispatch(server, id, msg)? {
+                    return Ok(());
                 }
             }
-            if server.reap(id) || server.peer_interest(id).is_none() {
+            if server.reap(id) {
                 watchers.remove(&id);
             }
         }
